@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"testing"
 	"time"
@@ -22,12 +24,31 @@ func TestServerConfig(t *testing.T) {
 	var config serverConfig
 	err = viper.Unmarshal(&config)
 	assert.NoError(t, err)
+	assertAllFieldsSet(t, config, "server")
 	assert.Equal(t, config, serverConfig{
 		Listen: ":8443",
+		Realm: serverConfigRealm{
+			STUNServers:       []string{"stun1.example.com:3478", "stun2.example.com:3478"},
+			STUNTimeout:       6 * time.Second,
+			PunchTimeout:      12 * time.Second,
+			HeartbeatInterval: 25 * time.Second,
+			Insecure:          true,
+			IPMode:            "v6",
+			PortMapping: realmPortMappingConfig{
+				Enabled:  true,
+				Timeout:  3 * time.Second,
+				Lifetime: 2 * time.Hour,
+			},
+		},
 		Obfs: serverConfigObfs{
 			Type: "salamander",
 			Salamander: serverConfigObfsSalamander{
 				Password: "cry_me_a_r1ver",
+			},
+			Gecko: serverConfigObfsGecko{
+				Password:      "g3ck0_in_the_wall",
+				MinPacketSize: 100,
+				MaxPacketSize: 1200,
 			},
 		},
 		TLS: &serverConfigTLS{
@@ -35,6 +56,9 @@ func TestServerConfig(t *testing.T) {
 			Key:      "some.key",
 			SNIGuard: "strict",
 			ClientCA: "some_ca.crt",
+		},
+		ECH: &serverConfigECH{
+			KeyPath: "some_ech.pem",
 		},
 		QUIC: serverConfigQUIC{
 			InitStreamReceiveWindow:     77881,
@@ -44,14 +68,23 @@ func TestServerConfig(t *testing.T) {
 			MaxIdleTimeout:              999 * time.Second,
 			MaxIncomingStreams:          256,
 			DisablePathMTUDiscovery:     true,
+			DisableStatelessReset:       true,
+		},
+		Mimic: mimicConfig{
+			Enabled:   true,
+			Interface: "eth0",
+			XDPMode:   "skb",
+			Path:      "/usr/bin/mimic",
+			ExtraArgs: []string{"--padding", "random"},
 		},
 		Congestion: serverConfigCongestion{
 			Type:       "reno",
 			BBRProfile: "aggressive",
 		},
 		Bandwidth: serverConfigBandwidth{
-			Up:   "500 mbps",
-			Down: "100 mbps",
+			Up:                      "500 mbps",
+			Down:                    "100 mbps",
+			DisableLossCompensation: true,
 		},
 		IgnoreClientBandwidth: true,
 		SpeedTest:             true,
@@ -107,6 +140,13 @@ func TestServerConfig(t *testing.T) {
 				"lmao(ok)",
 				"kek(cringe,boba,tea)",
 			},
+			Rules: []serverConfigACLRule{
+				{Outbound: "alice_exit", Match: `auth.id == "alice"`},
+				{Outbound: "default", Match: "dst.port == 53", Hijack: "1.1.1.1"},
+				{Legacy: "reject(geoip:cn)"},
+				{LegacyFile: "legacy_acl.txt"},
+			},
+			RulesFile:         "acl_rules.yaml",
 			GeoIP:             "some.dat",
 			GeoSite:           "some_site.dat",
 			GeoUpdateInterval: 168 * time.Hour,
@@ -209,6 +249,27 @@ func TestServerFillCongestionConfig(t *testing.T) {
 		}).fillCongestionConfig(&server.Config{})
 		assert.EqualError(t, err, `invalid config: congestion.bbrProfile: unsupported BBR profile "turbo"`)
 	})
+}
+
+func TestRejectConnect(t *testing.T) {
+	h := rejectConnect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("hello"))
+	}))
+	tests := []struct {
+		method, target string
+		status         int
+	}{
+		{http.MethodGet, "/", http.StatusOK},
+		{http.MethodPost, "/", http.StatusOK},
+		{http.MethodConnect, "example.org:443", http.StatusMethodNotAllowed},
+	}
+	for _, test := range tests {
+		t.Run(test.method, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest(test.method, test.target, nil))
+			assert.Equal(t, test.status, w.Code)
+		})
+	}
 }
 
 func TestResolveServerListenAddr(t *testing.T) {

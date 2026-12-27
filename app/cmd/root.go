@@ -21,9 +21,8 @@ const (
 	appDesc    = "a powerful, lightning fast and censorship resistant proxy"
 	appAuthors = "Aperture Internet Laboratory <https://github.com/apernet>"
 
-	appLogLevelEnv           = "HYSTERIA_LOG_LEVEL"
-	appLogFormatEnv          = "HYSTERIA_LOG_FORMAT"
-	appDisableUpdateCheckEnv = "HYSTERIA_DISABLE_UPDATE_CHECK"
+	appLogLevelEnv  = "HYSTERIA_LOG_LEVEL"
+	appLogFormatEnv = "HYSTERIA_LOG_FORMAT"
 )
 
 var (
@@ -57,10 +56,9 @@ var (
 
 // Flags
 var (
-	cfgFile            string
-	logLevel           string
-	logFormat          string
-	disableUpdateCheck bool
+	cfgFile   string
+	logLevel  string
+	logFormat string
 )
 
 var rootCmd = &cobra.Command{
@@ -118,7 +116,6 @@ func initFlags() {
 	rootCmd.PersistentFlags().StringVarP(&cfgFile, "config", "c", "", "config file")
 	rootCmd.PersistentFlags().StringVarP(&logLevel, "log-level", "l", envOrDefaultString(appLogLevelEnv, "info"), "log level")
 	rootCmd.PersistentFlags().StringVarP(&logFormat, "log-format", "f", envOrDefaultString(appLogFormatEnv, "console"), "log format")
-	rootCmd.PersistentFlags().BoolVar(&disableUpdateCheck, "disable-update-check", envOrDefaultBool(appDisableUpdateCheckEnv, false), "disable update check")
 }
 
 func initConfig() {

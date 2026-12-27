@@ -20,19 +20,39 @@ func TestClientConfig(t *testing.T) {
 	var config clientConfig
 	err = viper.Unmarshal(&config)
 	assert.NoError(t, err)
+	assertAllFieldsSet(t, config, "client")
 	assert.Equal(t, config, clientConfig{
 		Server: "example.com",
 		Auth:   "weak_ahh_password",
+		Realm: clientConfigRealm{
+			STUNServers:  []string{"stun1.example.com:3478", "stun2.example.com:3478"},
+			STUNTimeout:  6 * time.Second,
+			PunchTimeout: 12 * time.Second,
+			Insecure:     true,
+			IPMode:       "v4",
+			PortMapping: realmPortMappingConfig{
+				Enabled:  true,
+				Timeout:  3 * time.Second,
+				Lifetime: 2 * time.Hour,
+			},
+		},
 		Transport: clientConfigTransport{
 			Type: "udp",
 			UDP: clientConfigTransportUDP{
-				HopInterval: 30 * time.Second,
+				HopInterval:    30 * time.Second,
+				MinHopInterval: 10 * time.Second,
+				MaxHopInterval: 50 * time.Second,
 			},
 		},
 		Obfs: clientConfigObfs{
 			Type: "salamander",
 			Salamander: clientConfigObfsSalamander{
 				Password: "cry_me_a_r1ver",
+			},
+			Gecko: clientConfigObfsGecko{
+				Password:      "g3ck0_in_the_wall",
+				MinPacketSize: 100,
+				MaxPacketSize: 1200,
 			},
 		},
 		TLS: clientConfigTLS{
@@ -42,6 +62,7 @@ func TestClientConfig(t *testing.T) {
 			CA:                "custom_ca.crt",
 			ClientCertificate: "client.crt",
 			ClientKey:         "client.key",
+			ECH:               "AEv+DQBHAAAgACB3rc0Q",
 		},
 		QUIC: clientConfigQUIC{
 			InitStreamReceiveWindow:     1145141,
@@ -51,19 +72,28 @@ func TestClientConfig(t *testing.T) {
 			MaxIdleTimeout:              10 * time.Second,
 			KeepAlivePeriod:             4 * time.Second,
 			DisablePathMTUDiscovery:     true,
+			DisableChromeParrot:         true,
 			Sockopts: clientConfigQUICSockopts{
 				BindInterface:       stringRef("eth0"),
 				FirewallMark:        uint32Ref(1234),
 				FdControlUnixSocket: stringRef("test.sock"),
 			},
 		},
+		Mimic: mimicConfig{
+			Enabled:   true,
+			Interface: "eth0",
+			XDPMode:   "skb",
+			Path:      "/usr/bin/mimic",
+			ExtraArgs: []string{"--padding", "random"},
+		},
 		Congestion: clientConfigCongestion{
 			Type:       "bbr",
 			BBRProfile: "aggressive",
 		},
 		Bandwidth: clientConfigBandwidth{
-			Up:   "200 mbps",
-			Down: "1 gbps",
+			Up:                      "200 mbps",
+			Down:                    "1 gbps",
+			DisableLossCompensation: true,
 		},
 		FastOpen: true,
 		Lazy:     true,
@@ -111,13 +141,11 @@ func TestClientConfig(t *testing.T) {
 				IPv6 string `mapstructure:"ipv6"`
 			}{IPv4: "100.100.100.101/30", IPv6: "2001::ffff:ffff:ffff:fff1/126"},
 			Route: &struct {
-				Strict      bool     `mapstructure:"strict"`
 				IPv4        []string `mapstructure:"ipv4"`
 				IPv6        []string `mapstructure:"ipv6"`
 				IPv4Exclude []string `mapstructure:"ipv4Exclude"`
 				IPv6Exclude []string `mapstructure:"ipv6Exclude"`
 			}{
-				Strict:      true,
 				IPv4:        []string{"0.0.0.0/0"},
 				IPv6:        []string{"2000::/3"},
 				IPv4Exclude: []string{"192.0.2.1/32"},
@@ -159,7 +187,7 @@ func TestClientConfigURI(t *testing.T) {
 			},
 		},
 		{
-			uri:   "hysteria2://noauth.com/?insecure=1&obfs=salamander&obfs-password=66ccff&pinSHA256=deadbeef&sni=crap.cc",
+			uri:   "hysteria2://noauth.com/?ech=AAj%2BDQAEAAAAAA%3D%3D&insecure=1&obfs=salamander&obfs-password=66ccff&pinSHA256=deadbeef&sni=crap.cc",
 			uriOK: true,
 			config: &clientConfig{
 				Server: "noauth.com",
@@ -174,6 +202,21 @@ func TestClientConfigURI(t *testing.T) {
 					SNI:       "crap.cc",
 					Insecure:  true,
 					PinSHA256: "deadbeef",
+					ECH:       "AAj+DQAEAAAAAA==",
+				},
+			},
+		},
+		{
+			uri:   "hysteria2://pw@geckotown.com:8443/?obfs=gecko&obfs-password=hidden",
+			uriOK: true,
+			config: &clientConfig{
+				Server: "geckotown.com:8443",
+				Auth:   "pw",
+				Obfs: clientConfigObfs{
+					Type: "gecko",
+					Gecko: clientConfigObfsGecko{
+						Password: "hidden",
+					},
 				},
 			},
 		},
@@ -238,13 +281,48 @@ func TestSingleUseConnFactory(t *testing.T) {
 	assert.NoError(t, err)
 	defer conn.Close()
 
-	f := &singleUseConnFactory{Conn: conn}
+	f := &singleUseConnFactory{Open: func() (net.PacketConn, error) { return conn, nil }}
 	got, err := f.New(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443})
 	assert.NoError(t, err)
 	assert.Equal(t, conn, got)
 
 	_, err = f.New(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443})
 	assert.Error(t, err)
+}
+
+func TestParseServerAddrString(t *testing.T) {
+	tests := []struct {
+		addr, host, port, hostPort string
+	}{
+		{"example.com", "example.com", "443", "example.com:443"},
+		{"example.com:8443", "example.com", "8443", "example.com:8443"},
+		{"192.0.2.1", "192.0.2.1", "443", "192.0.2.1:443"},
+		{"2001:db8::1", "2001:db8::1", "443", "[2001:db8::1]:443"},
+		{"[2001:db8::1]", "2001:db8::1", "443", "[2001:db8::1]:443"},
+		{"[2001:db8::1]:8443", "2001:db8::1", "8443", "[2001:db8::1]:8443"},
+		{"[2001:db8::1]:1000-2000", "2001:db8::1", "1000-2000", "[2001:db8::1]:1000-2000"},
+	}
+	for _, test := range tests {
+		t.Run(test.addr, func(t *testing.T) {
+			host, port, hostPort := parseServerAddrString(test.addr)
+			assert.Equal(t, test.host, host)
+			assert.Equal(t, test.port, port)
+			assert.Equal(t, test.hostPort, hostPort)
+		})
+	}
+}
+
+// TestClientConfigIPv6URIDefaultPort checks that an IPv6 server in a URI
+// (which must be in brackets) gets the default port 443.
+func TestClientConfigIPv6URIDefaultPort(t *testing.T) {
+	c := &clientConfig{Server: "hysteria2://pw@[2001:db8::1]/"}
+	hyConfig, err := c.Config()
+	assert.NoError(t, err)
+	if err != nil {
+		return
+	}
+	assert.Equal(t, &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 443}, hyConfig.ServerAddr)
+	assert.Equal(t, "2001:db8::1", hyConfig.TLSConfig.ServerName)
 }
 
 func TestParseAddrPorts(t *testing.T) {

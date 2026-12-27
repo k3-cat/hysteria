@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -19,6 +20,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/apernet/hysteria/app/v2/internal/mimic"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -39,7 +42,10 @@ import (
 )
 
 const (
-	defaultListenAddr = ":443"
+	defaultListenAddr                  = ":443"
+	masqueradeProxyBufferSize          = 32 * 1024
+	masqueradeProxyMaxIdleConnections  = 100
+	masqueradeProxyMaxIdleConnsPerHost = 32
 )
 
 var serverCmd = &cobra.Command{
@@ -57,7 +63,9 @@ type serverConfig struct {
 	Realm                 serverConfigRealm           `mapstructure:"realm"`
 	Obfs                  serverConfigObfs            `mapstructure:"obfs"`
 	TLS                   *serverConfigTLS            `mapstructure:"tls"`
+	ECH                   *serverConfigECH            `mapstructure:"ech"`
 	QUIC                  serverConfigQUIC            `mapstructure:"quic"`
+	Mimic                 mimicConfig                 `mapstructure:"mimic"`
 	Congestion            serverConfigCongestion      `mapstructure:"congestion"`
 	Bandwidth             serverConfigBandwidth       `mapstructure:"bandwidth"`
 	IgnoreClientBandwidth bool                        `mapstructure:"ignoreClientBandwidth"`
@@ -74,20 +82,29 @@ type serverConfig struct {
 }
 
 type serverConfigRealm struct {
-	STUNServers       []string      `mapstructure:"stunServers"`
-	STUNTimeout       time.Duration `mapstructure:"stunTimeout"`
-	PunchTimeout      time.Duration `mapstructure:"punchTimeout"`
-	HeartbeatInterval time.Duration `mapstructure:"heartbeatInterval"`
-	Insecure          bool          `mapstructure:"insecure"`
+	STUNServers       []string               `mapstructure:"stunServers"`
+	STUNTimeout       time.Duration          `mapstructure:"stunTimeout"`
+	PunchTimeout      time.Duration          `mapstructure:"punchTimeout"`
+	HeartbeatInterval time.Duration          `mapstructure:"heartbeatInterval"`
+	Insecure          bool                   `mapstructure:"insecure"`
+	IPMode            string                 `mapstructure:"ipMode"`
+	PortMapping       realmPortMappingConfig `mapstructure:"portMapping"`
 }
 
 type serverConfigObfsSalamander struct {
 	Password string `mapstructure:"password"`
 }
 
+type serverConfigObfsGecko struct {
+	Password      string `mapstructure:"password"`
+	MinPacketSize int    `mapstructure:"minPacketSize"`
+	MaxPacketSize int    `mapstructure:"maxPacketSize"`
+}
+
 type serverConfigObfs struct {
 	Type       string                     `mapstructure:"type"`
 	Salamander serverConfigObfsSalamander `mapstructure:"salamander"`
+	Gecko      serverConfigObfsGecko      `mapstructure:"gecko"`
 }
 
 type serverConfigTLS struct {
@@ -95,6 +112,10 @@ type serverConfigTLS struct {
 	Key      string `mapstructure:"key"`
 	SNIGuard string `mapstructure:"sniGuard"` // "disable", "dns-san", "strict"
 	ClientCA string `mapstructure:"clientCA"`
+}
+
+type serverConfigECH struct {
+	KeyPath string `mapstructure:"keyPath"`
 }
 
 type serverConfigQUIC struct {
@@ -105,11 +126,13 @@ type serverConfigQUIC struct {
 	MaxIdleTimeout              time.Duration `mapstructure:"maxIdleTimeout"`
 	MaxIncomingStreams          int64         `mapstructure:"maxIncomingStreams"`
 	DisablePathMTUDiscovery     bool          `mapstructure:"disablePathMTUDiscovery"`
+	DisableStatelessReset       bool          `mapstructure:"disableStatelessReset"`
 }
 
 type serverConfigBandwidth struct {
-	Up   string `mapstructure:"up"`
-	Down string `mapstructure:"down"`
+	Up                      string `mapstructure:"up"`
+	Down                    string `mapstructure:"down"`
+	DisableLossCompensation bool   `mapstructure:"disableLossCompensation"`
 }
 
 type serverConfigCongestion struct {
@@ -171,11 +194,13 @@ type serverConfigSniff struct {
 }
 
 type serverConfigACL struct {
-	File              string        `mapstructure:"file"`
-	Inline            []string      `mapstructure:"inline"`
-	GeoIP             string        `mapstructure:"geoip"`
-	GeoSite           string        `mapstructure:"geosite"`
-	GeoUpdateInterval time.Duration `mapstructure:"geoUpdateInterval"`
+	File              string                `mapstructure:"file"`   // Legacy syntax
+	Inline            []string              `mapstructure:"inline"` // Legacy syntax
+	Rules             []serverConfigACLRule `mapstructure:"rules"`
+	RulesFile         string                `mapstructure:"rulesFile"`
+	GeoIP             string                `mapstructure:"geoip"`
+	GeoSite           string                `mapstructure:"geosite"`
+	GeoUpdateInterval time.Duration         `mapstructure:"geoUpdateInterval"`
 }
 
 type serverConfigOutboundDirect struct {
@@ -219,6 +244,31 @@ type serverConfigMasqueradeProxy struct {
 	RewriteHost bool   `mapstructure:"rewriteHost"`
 	XForwarded  bool   `mapstructure:"xForwarded"`
 	Insecure    bool   `mapstructure:"insecure"`
+}
+
+type masqueradeProxyBufferPool struct {
+	pool sync.Pool
+}
+
+func newMasqueradeProxyBufferPool() *masqueradeProxyBufferPool {
+	return &masqueradeProxyBufferPool{
+		pool: sync.Pool{
+			New: func() any {
+				return make([]byte, masqueradeProxyBufferSize)
+			},
+		},
+	}
+}
+
+func (p *masqueradeProxyBufferPool) Get() []byte {
+	return p.pool.Get().([]byte)
+}
+
+func (p *masqueradeProxyBufferPool) Put(buf []byte) {
+	if cap(buf) < masqueradeProxyBufferSize {
+		return
+	}
+	p.pool.Put(buf[:masqueradeProxyBufferSize])
 }
 
 type serverConfigMasqueradeString struct {
@@ -275,23 +325,13 @@ func (c *serverConfig) fillConn(hyConfig *server.Config) error {
 		}
 		packetConn = conn
 	}
-
-	switch strings.ToLower(c.Obfs.Type) {
-	case "", "plain":
-		hyConfig.Conn = packetConn
-		return nil
-	case "salamander":
-		ob, err := obfs.NewSalamanderObfuscator([]byte(c.Obfs.Salamander.Password))
-		if err != nil {
-			_ = packetConn.Close()
-			return configError{Field: "obfs.salamander.password", Err: err}
-		}
-		hyConfig.Conn = obfs.WrapPacketConn(packetConn, ob)
-		return nil
-	default:
+	wrapped, err := c.wrapObfs(packetConn)
+	if err != nil {
 		_ = packetConn.Close()
-		return configError{Field: "obfs.type", Err: errors.New("unsupported obfuscation type")}
+		return err
 	}
+	hyConfig.Conn = wrapped
+	return nil
 }
 
 func parseServerRealmAddr(listen string) (*realm.Addr, bool, error) {
@@ -310,11 +350,15 @@ func (c *serverConfig) fillRealmConn(hyConfig *server.Config, addr *realm.Addr) 
 		zap.String("realm", addr.RealmID),
 		zap.String("realmServer", addr.HostPort),
 		zap.String("scheme", addr.RendezvousScheme))
+	family, network, err := realmIPMode(c.Realm.IPMode)
+	if err != nil {
+		return configError{Field: "realm.ipMode", Err: err}
+	}
 	listenAddr := &net.UDPAddr{}
 	if addr.LocalPort != 0 {
 		listenAddr.Port = addr.LocalPort
 	}
-	conn, err := correctnet.ListenUDP("udp", listenAddr)
+	conn, err := correctnet.ListenUDP(network, listenAddr)
 	if err != nil {
 		return configError{Field: "listen", Err: err}
 	}
@@ -327,13 +371,14 @@ func (c *serverConfig) fillRealmConn(hyConfig *server.Config, addr *realm.Addr) 
 		_ = conn.Close()
 		return configError{Field: "realm", Err: err}
 	}
-	packetConn, err := c.wrapServerPacketConn(punchConn, conn)
+	packetConn, err := c.wrapObfs(punchConn)
 	if err != nil {
+		_ = conn.Close()
 		return err
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	runtime, err := c.startRealmServerRuntime(ctx, cancel, addr, punchConn)
+	runtime, err := c.startRealmServerRuntime(ctx, cancel, addr, punchConn, family)
 	if err != nil {
 		cancel()
 		_ = packetConn.Close()
@@ -344,19 +389,27 @@ func (c *serverConfig) fillRealmConn(hyConfig *server.Config, addr *realm.Addr) 
 	return nil
 }
 
-func (c *serverConfig) wrapServerPacketConn(packetConn net.PacketConn, udpConn *net.UDPConn) (net.PacketConn, error) {
+func (c *serverConfig) wrapObfs(conn net.PacketConn) (net.PacketConn, error) {
 	switch strings.ToLower(c.Obfs.Type) {
 	case "", "plain":
-		return packetConn, nil
+		return conn, nil
 	case "salamander":
-		ob, err := obfs.NewSalamanderObfuscator([]byte(c.Obfs.Salamander.Password))
+		wrapped, err := obfs.WrapPacketConnSalamander(conn, []byte(c.Obfs.Salamander.Password))
 		if err != nil {
-			_ = udpConn.Close()
 			return nil, configError{Field: "obfs.salamander.password", Err: err}
 		}
-		return obfs.WrapPacketConn(packetConn, ob), nil
+		return wrapped, nil
+	case "gecko":
+		wrapped, err := obfs.WrapPacketConnGecko(conn, obfs.GeckoOptions{
+			Password:      []byte(c.Obfs.Gecko.Password),
+			MinPacketSize: c.Obfs.Gecko.MinPacketSize,
+			MaxPacketSize: c.Obfs.Gecko.MaxPacketSize,
+		})
+		if err != nil {
+			return nil, configError{Field: "obfs.gecko", Err: err}
+		}
+		return wrapped, nil
 	default:
-		_ = udpConn.Close()
 		return nil, configError{Field: "obfs.type", Err: errors.New("unsupported obfuscation type")}
 	}
 }
@@ -380,7 +433,7 @@ func resolveServerListenAddr(listenAddr string) (*net.UDPAddr, eUtils.PortUnion,
 	return uAddr, portUnion, err
 }
 
-func (c *serverConfig) startRealmServerRuntime(ctx context.Context, cancel context.CancelFunc, addr *realm.Addr, punchConn *realm.PunchPacketConn) (*realmServerRuntime, error) {
+func (c *serverConfig) startRealmServerRuntime(ctx context.Context, cancel context.CancelFunc, addr *realm.Addr, punchConn *realm.PunchPacketConn, family realm.AddrFamily) (*realmServerRuntime, error) {
 	stunServers := c.realmSTUNServers(addr)
 	rClient, err := realm.NewClientFromAddr(addr, c.realmHTTPClient())
 	if err != nil {
@@ -398,15 +451,37 @@ func (c *serverConfig) startRealmServerRuntime(ctx context.Context, cancel conte
 		stunServers: stunServers,
 		puncher:     puncher,
 		config:      c.Realm,
+		family:      family,
+	}
+	// Gateway port mapping (UPnP/NAT-PMP) runs before STUN.
+	// With the pinhole in place, in a double-NAT setup,
+	// the address STUN observes corresponds to a path whose inner leg
+	// goes through the static mapping rather than a filtered dynamic one.
+	if c.Realm.PortMapping.Enabled {
+		localPort := 0
+		if udpAddr, ok := punchConn.LocalAddr().(*net.UDPAddr); ok {
+			localPort = udpAddr.Port
+		}
+		rt.mapper = newRealmPortMapper(ctx, addr.RealmID, localPort, c.Realm.PortMapping)
+	}
+	cleanupMapper := func() {
+		if rt.mapper != nil {
+			_ = rt.mapper.Close()
+		}
 	}
 	if _, _, err := rt.refreshAddrsDirect(ctx); err != nil {
+		cleanupMapper()
 		return nil, configError{Field: "realm.stun", Err: err}
 	}
 	initialSession, err := rt.register(ctx)
 	if err != nil {
+		cleanupMapper()
 		return nil, configError{Field: "realm.register", Err: err}
 	}
 	rt.setSession(initialSession)
+	if rt.mapper != nil {
+		go realmPortMapLoop(ctx, addr.RealmID, rt.mapper)
+	}
 	go rt.run(ctx, initialSession)
 	return rt, nil
 }
@@ -440,6 +515,8 @@ type realmServerRuntime struct {
 	stunServers []string
 	puncher     *realm.ServerPuncher
 	config      serverConfigRealm
+	family      realm.AddrFamily
+	mapper      *realm.PortMapper // nil if port mapping is disabled or failed
 
 	mu      sync.Mutex
 	session realmSession
@@ -661,11 +738,20 @@ func (r *realmServerRuntime) connectAddrs(ctx context.Context) ([]netip.AddrPort
 
 func (r *realmServerRuntime) cachedAddrs() []netip.AddrPort {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.addrs == nil || time.Since(r.addrsAt) >= realmConnectSTUNCacheTTL {
+		r.mu.Unlock()
 		return nil
 	}
-	return append([]netip.AddrPort(nil), r.addrs...)
+	addrs := append([]netip.AddrPort(nil), r.addrs...)
+	r.mu.Unlock()
+	return r.withMappedAddr(addrs)
+}
+
+func (r *realmServerRuntime) withMappedAddr(addrs []netip.AddrPort) []netip.AddrPort {
+	if r.mapper == nil {
+		return addrs
+	}
+	return mergeMappedAddr(addrs, r.mapper.ExternalAddr())
 }
 
 func (r *realmServerRuntime) respond(ctx context.Context, ev *realm.PunchEvent) {
@@ -703,6 +789,7 @@ func (r *realmServerRuntime) respond(ctx context.Context, ev *realm.PunchEvent) 
 	start := time.Now()
 	result, err := r.puncher.Respond(ctx, ev.Nonce, freshAddrs, peerAddrs, ev.PunchMetadata, realm.PunchConfig{
 		Timeout: r.config.PunchTimeout,
+		Family:  r.family,
 	})
 	if err != nil {
 		logger.Warn("realm punch failed", zap.String("realm", r.realmID), zap.String("attempt", attempt), zap.Error(err))
@@ -764,6 +851,7 @@ func (r *realmServerRuntime) refreshAddrsWith(ctx context.Context, discover func
 	addrs, err := discover(ctx, realm.STUNConfig{
 		Servers: r.stunServers,
 		Timeout: r.config.STUNTimeout,
+		Family:  r.family,
 	})
 	if err != nil {
 		return nil, false, err
@@ -781,13 +869,14 @@ func (r *realmServerRuntime) refreshAddrsWith(ctx context.Context, discover func
 		zap.Strings("addresses", addrPortStrings(current)),
 		zap.Bool("changed", changed),
 		zap.String("duration", formatLogDuration(time.Since(start))))
-	return current, changed, nil
+	return r.withMappedAddr(current), changed, nil
 }
 
 func (r *realmServerRuntime) currentAddrs() []netip.AddrPort {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]netip.AddrPort(nil), r.addrs...)
+	addrs := append([]netip.AddrPort(nil), r.addrs...)
+	r.mu.Unlock()
+	return r.withMappedAddr(addrs)
 }
 
 func sessionTTLDuration(ttl int) time.Duration {
@@ -876,6 +965,18 @@ func (c *serverConfig) fillTLSConfig(hyConfig *server.Config) error {
 			hyConfig.TLSConfig.ClientCAs = cPool
 		}
 	}
+	if c.ECH != nil {
+		if c.ECH.KeyPath == "" {
+			return configError{Field: "ech.keyPath", Err: errors.New("empty ECH key path")}
+		}
+		keys, configList, err := utils.LoadECHKeys(c.ECH.KeyPath)
+		if err != nil {
+			return configError{Field: "ech.keyPath", Err: err}
+		}
+		hyConfig.TLSConfig.ECHKeys = keys
+		logger.Info("ECH enabled, set the following config list on clients (tls.ech)",
+			zap.String("configList", base64.StdEncoding.EncodeToString(configList)))
+	}
 	return nil
 }
 
@@ -888,6 +989,9 @@ func (c *serverConfig) fillQUICConfig(hyConfig *server.Config) error {
 		MaxIdleTimeout:                 c.QUIC.MaxIdleTimeout,
 		MaxIncomingStreams:             c.QUIC.MaxIncomingStreams,
 		DisablePathMTUDiscovery:        c.QUIC.DisablePathMTUDiscovery,
+		DisableStatelessReset:          c.QUIC.DisableStatelessReset,
+		// See the client side: Mimic and GSO are mutually exclusive.
+		DisableGSO: c.Mimic.Enabled,
 	}
 	return nil
 }
@@ -973,7 +1077,47 @@ func (c *serverConfig) fillOutboundConfig(hyConfig *server.Config) error {
 	// Depending on the config, we build a chain like this:
 	// Resolver(ACL(Outbounds...))
 
-	// Outbounds
+	obs, err := c.outboundEntries()
+	if err != nil {
+		return err
+	}
+
+	var uOb outbounds.PluggableOutbound // "unified" outbound
+
+	// ACL
+	aclRules, aclField, err := c.ACL.aclRules()
+	if err != nil {
+		return configError{Field: aclField, Err: err}
+	}
+	hasACL := aclField != ""
+	if hasACL {
+		uOb, err = outbounds.NewACLEngine(aclRules, obs, c.geoLoader())
+		if err != nil {
+			return configError{Field: aclField, Err: err}
+		}
+	} else {
+		// No ACL, use the first outbound
+		uOb = obs[0].Outbound
+	}
+
+	// Resolver
+	uOb, err = c.wrapResolver(uOb, hasACL)
+	if err != nil {
+		return err
+	}
+
+	// Speed test
+	if c.SpeedTest {
+		uOb = outbounds.NewSpeedtestHandler(uOb)
+	}
+
+	hyConfig.Outbound = &outbounds.PluggableOutboundAdapter{PluggableOutbound: uOb}
+	return nil
+}
+
+// outboundEntries creates the outbounds from the config.
+// It always returns at least one outbound.
+func (c *serverConfig) outboundEntries() ([]outbounds.OutboundEntry, error) {
 	var obs []outbounds.OutboundEntry
 	if len(c.Outbounds) == 0 {
 		// Guarantee we have at least one outbound
@@ -985,7 +1129,7 @@ func (c *serverConfig) fillOutboundConfig(hyConfig *server.Config) error {
 		obs = make([]outbounds.OutboundEntry, len(c.Outbounds))
 		for i, entry := range c.Outbounds {
 			if entry.Name == "" {
-				return configError{Field: "outbounds.name", Err: errors.New("empty outbound name")}
+				return nil, configError{Field: "outbounds.name", Err: errors.New("empty outbound name")}
 			}
 			var ob outbounds.PluggableOutbound
 			var err error
@@ -1000,85 +1144,60 @@ func (c *serverConfig) fillOutboundConfig(hyConfig *server.Config) error {
 				err = configError{Field: "outbounds.type", Err: errors.New("unsupported outbound type")}
 			}
 			if err != nil {
-				return err
+				return nil, err
 			}
 			obs[i] = outbounds.OutboundEntry{Name: entry.Name, Outbound: ob}
 		}
 	}
 
-	var uOb outbounds.PluggableOutbound // "unified" outbound
+	return obs, nil
+}
 
-	// ACL
-	hasACL := false
-	if c.ACL.File != "" && len(c.ACL.Inline) > 0 {
-		return configError{Field: "acl", Err: errors.New("cannot set both acl.file and acl.inline")}
-	}
-	gLoader := &utils.GeoLoader{
+func (c *serverConfig) geoLoader() *utils.GeoLoader {
+	return &utils.GeoLoader{
 		GeoIPFilename:   c.ACL.GeoIP,
 		GeoSiteFilename: c.ACL.GeoSite,
 		UpdateInterval:  c.ACL.GeoUpdateInterval,
 		DownloadFunc:    geoDownloadFunc,
 		DownloadErrFunc: geoDownloadErrFunc,
 	}
-	if c.ACL.File != "" {
-		hasACL = true
-		acl, err := outbounds.NewACLEngineFromFile(c.ACL.File, obs, gLoader)
-		if err != nil {
-			return configError{Field: "acl.file", Err: err}
-		}
-		uOb = acl
-	} else if len(c.ACL.Inline) > 0 {
-		hasACL = true
-		acl, err := outbounds.NewACLEngineFromString(strings.Join(c.ACL.Inline, "\n"), obs, gLoader)
-		if err != nil {
-			return configError{Field: "acl.inline", Err: err}
-		}
-		uOb = acl
-	} else {
-		// No ACL, use the first outbound
-		uOb = obs[0].Outbound
-	}
+}
 
-	// Resolver
+// wrapResolver puts the configured resolver in front of next.
+func (c *serverConfig) wrapResolver(next outbounds.PluggableOutbound, hasACL bool) (outbounds.PluggableOutbound, error) {
 	switch strings.ToLower(c.Resolver.Type) {
 	case "", "system":
 		if hasACL {
 			// If the user uses ACL, we must put a resolver in front of it,
 			// for IP rules to work on domain requests.
-			uOb = outbounds.NewSystemResolver(uOb)
+			next = outbounds.NewSystemResolver(next)
 		}
 		// Otherwise we can just rely on outbound handling on its own.
 	case "tcp":
 		if c.Resolver.TCP.Addr == "" {
-			return configError{Field: "resolver.tcp.addr", Err: errors.New("empty resolver address")}
+			return nil, configError{Field: "resolver.tcp.addr", Err: errors.New("empty resolver address")}
 		}
-		uOb = outbounds.NewStandardResolverTCP(c.Resolver.TCP.Addr, c.Resolver.TCP.Timeout, uOb)
+		next = outbounds.NewStandardResolverTCP(c.Resolver.TCP.Addr, c.Resolver.TCP.Timeout, next)
 	case "udp":
 		if c.Resolver.UDP.Addr == "" {
-			return configError{Field: "resolver.udp.addr", Err: errors.New("empty resolver address")}
+			return nil, configError{Field: "resolver.udp.addr", Err: errors.New("empty resolver address")}
 		}
-		uOb = outbounds.NewStandardResolverUDP(c.Resolver.UDP.Addr, c.Resolver.UDP.Timeout, uOb)
+		next = outbounds.NewStandardResolverUDP(c.Resolver.UDP.Addr, c.Resolver.UDP.Timeout, next)
 	case "tls", "tcp-tls":
 		if c.Resolver.TLS.Addr == "" {
-			return configError{Field: "resolver.tls.addr", Err: errors.New("empty resolver address")}
+			return nil, configError{Field: "resolver.tls.addr", Err: errors.New("empty resolver address")}
 		}
-		uOb = outbounds.NewStandardResolverTLS(c.Resolver.TLS.Addr, c.Resolver.TLS.Timeout, c.Resolver.TLS.SNI, c.Resolver.TLS.Insecure, uOb)
+		next = outbounds.NewStandardResolverTLS(c.Resolver.TLS.Addr, c.Resolver.TLS.Timeout, c.Resolver.TLS.SNI, c.Resolver.TLS.Insecure, next)
 	case "https", "http":
 		if c.Resolver.HTTPS.Addr == "" {
-			return configError{Field: "resolver.https.addr", Err: errors.New("empty resolver address")}
+			return nil, configError{Field: "resolver.https.addr", Err: errors.New("empty resolver address")}
 		}
-		uOb = outbounds.NewDoHResolver(c.Resolver.HTTPS.Addr, c.Resolver.HTTPS.Timeout, c.Resolver.HTTPS.SNI, c.Resolver.HTTPS.Insecure, uOb)
+		next = outbounds.NewDoHResolver(c.Resolver.HTTPS.Addr, c.Resolver.HTTPS.Timeout, c.Resolver.HTTPS.SNI, c.Resolver.HTTPS.Insecure, next)
 	default:
-		return configError{Field: "resolver.type", Err: errors.New("unsupported resolver type")}
+		return nil, configError{Field: "resolver.type", Err: errors.New("unsupported resolver type")}
 	}
 
-	// Speed test
-	if c.SpeedTest {
-		uOb = outbounds.NewSpeedtestHandler(uOb)
-	}
-
-	hyConfig.Outbound = &outbounds.PluggableOutboundAdapter{PluggableOutbound: uOb}
-	return nil
+	return next, nil
 }
 
 func (c *serverConfig) fillBandwidthConfig(hyConfig *server.Config) error {
@@ -1095,6 +1214,7 @@ func (c *serverConfig) fillBandwidthConfig(hyConfig *server.Config) error {
 			return configError{Field: "bandwidth.down", Err: err}
 		}
 	}
+	hyConfig.BandwidthConfig.DisableLossCompensation = c.Bandwidth.DisableLossCompensation
 	return nil
 }
 
@@ -1177,6 +1297,99 @@ func (c *serverConfig) fillTrafficLogger(hyConfig *server.Config) error {
 	return nil
 }
 
+func newMasqueradeProxyHandler(config serverConfigMasqueradeProxy) (http.Handler, error) {
+	if config.URL == "" {
+		return nil, errors.New("empty proxy url")
+	}
+	target, transport, err := newMasqueradeProxyTarget(config.URL, config.Insecure)
+	if err != nil {
+		return nil, err
+	}
+	return &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(target)
+			// SetURL rewrites the Host header,
+			// but we don't want that if rewriteHost is false
+			if !config.RewriteHost {
+				r.Out.Host = r.In.Host
+			}
+			if config.XForwarded {
+				r.SetXForwarded()
+			}
+		},
+		Transport:  transport,
+		BufferPool: newMasqueradeProxyBufferPool(),
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			logger.Error("HTTP reverse proxy error", zap.Error(err))
+			w.WriteHeader(http.StatusBadGateway)
+		},
+	}, nil
+}
+
+func newMasqueradeProxyTarget(rawURL string, insecure bool) (*url.URL, http.RoundTripper, error) {
+	target, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	switch target.Scheme {
+	case "http", "https":
+		transport := http.DefaultTransport
+		if insecure {
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			if tr.TLSClientConfig == nil {
+				tr.TLSClientConfig = &tls.Config{}
+			} else {
+				tr.TLSClientConfig = tr.TLSClientConfig.Clone()
+			}
+			tr.TLSClientConfig.InsecureSkipVerify = true
+			transport = tr
+		}
+		return target, transport, nil
+	case "unix":
+		return newUnixMasqueradeProxyTarget(target)
+	case "":
+		if strings.HasPrefix(target.Path, "/") {
+			return newUnixMasqueradeProxyTarget(target)
+		}
+		fallthrough
+	default:
+		return nil, nil, fmt.Errorf("unsupported protocol scheme \"%s\"", target.Scheme)
+	}
+}
+
+func newUnixMasqueradeProxyTarget(parsedURL *url.URL) (*url.URL, http.RoundTripper, error) {
+	if parsedURL.Opaque != "" {
+		return nil, nil, errors.New("invalid unix socket URL: path must be absolute")
+	}
+	if parsedURL.User != nil {
+		return nil, nil, errors.New("invalid unix socket URL: userinfo is not supported")
+	}
+	if parsedURL.Host != "" {
+		return nil, nil, errors.New("invalid unix socket URL: host must be empty")
+	}
+	if parsedURL.RawQuery != "" || parsedURL.ForceQuery || parsedURL.Fragment != "" {
+		return nil, nil, errors.New("invalid unix socket URL: query and fragment are not supported")
+	}
+	if parsedURL.Path == "" {
+		return nil, nil, errors.New("empty unix socket path")
+	}
+	if !strings.HasPrefix(parsedURL.Path, "/") {
+		return nil, nil, errors.New("invalid unix socket URL: path must be absolute")
+	}
+
+	socketPath := parsedURL.Path
+	dialer := &net.Dialer{Timeout: 30 * time.Second}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, "unix", socketPath)
+	}
+	transport.MaxIdleConns = masqueradeProxyMaxIdleConnections
+	transport.MaxIdleConnsPerHost = masqueradeProxyMaxIdleConnsPerHost
+
+	return &url.URL{Scheme: "http", Host: "localhost"}, transport, nil
+}
+
 // fillMasqHandler must be called after fillConn, as we may need to extract the QUIC
 // port number from Conn for MasqTCPServer.
 func (c *serverConfig) fillMasqHandler(hyConfig *server.Config) error {
@@ -1188,54 +1401,12 @@ func (c *serverConfig) fillMasqHandler(hyConfig *server.Config) error {
 		if c.Masquerade.File.Dir == "" {
 			return configError{Field: "masquerade.file.dir", Err: errors.New("empty file directory")}
 		}
-		handler = http.FileServer(http.Dir(c.Masquerade.File.Dir))
+		handler = rejectConnect(http.FileServer(http.Dir(c.Masquerade.File.Dir)))
 	case "proxy":
-		if c.Masquerade.Proxy.URL == "" {
-			return configError{Field: "masquerade.proxy.url", Err: errors.New("empty proxy url")}
-		}
-		u, err := url.Parse(c.Masquerade.Proxy.URL)
+		var err error
+		handler, err = newMasqueradeProxyHandler(c.Masquerade.Proxy)
 		if err != nil {
 			return configError{Field: "masquerade.proxy.url", Err: err}
-		}
-		if u.Scheme != "http" && u.Scheme != "https" {
-			return configError{Field: "masquerade.proxy.url", Err: fmt.Errorf("unsupported protocol scheme \"%s\"", u.Scheme)}
-		}
-		transport := http.DefaultTransport
-		if c.Masquerade.Proxy.Insecure {
-			transport = &http.Transport{
-				TLSClientConfig: &tls.Config{
-					InsecureSkipVerify: true,
-				},
-				// use default configs from http.DefaultTransport
-				Proxy: http.ProxyFromEnvironment,
-				DialContext: (&net.Dialer{
-					Timeout:   30 * time.Second,
-					KeepAlive: 30 * time.Second,
-				}).DialContext,
-				ForceAttemptHTTP2:     true,
-				MaxIdleConns:          100,
-				IdleConnTimeout:       90 * time.Second,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ExpectContinueTimeout: 1 * time.Second,
-			}
-		}
-		handler = &httputil.ReverseProxy{
-			Rewrite: func(r *httputil.ProxyRequest) {
-				r.SetURL(u)
-				// SetURL rewrites the Host header,
-				// but we don't want that if rewriteHost is false
-				if !c.Masquerade.Proxy.RewriteHost {
-					r.Out.Host = r.In.Host
-				}
-				if c.Masquerade.Proxy.XForwarded {
-					r.SetXForwarded()
-				}
-			},
-			Transport: transport,
-			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-				logger.Error("HTTP reverse proxy error", zap.Error(err))
-				w.WriteHeader(http.StatusBadGateway)
-			},
 		}
 	case "string":
 		if c.Masquerade.String.Content == "" {
@@ -1248,7 +1419,7 @@ func (c *serverConfig) fillMasqHandler(hyConfig *server.Config) error {
 			// 233 is reserved for Hysteria authentication
 			return configError{Field: "masquerade.string.statusCode", Err: errors.New("invalid status code (must be 200-599, except 233)")}
 		}
-		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler = rejectConnect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			for k, v := range c.Masquerade.String.Headers {
 				w.Header().Set(k, v)
 			}
@@ -1258,7 +1429,7 @@ func (c *serverConfig) fillMasqHandler(hyConfig *server.Config) error {
 				w.WriteHeader(http.StatusOK) // Use 200 OK by default
 			}
 			_, _ = w.Write([]byte(c.Masquerade.String.Content))
-		})
+		}))
 	default:
 		return configError{Field: "masquerade.type", Err: errors.New("unsupported masquerade type")}
 	}
@@ -1273,8 +1444,9 @@ func (c *serverConfig) fillMasqHandler(hyConfig *server.Config) error {
 			HTTPSPort: extractPortFromAddr(c.Masquerade.ListenHTTPS),
 			Handler:   &masqHandlerLogWrapper{H: handler, QUIC: false},
 			TLSConfig: &tls.Config{
-				Certificates:   hyConfig.TLSConfig.Certificates,
-				GetCertificate: hyConfig.TLSConfig.GetCertificate,
+				Certificates:             hyConfig.TLSConfig.Certificates,
+				GetCertificate:           hyConfig.TLSConfig.GetCertificate,
+				EncryptedClientHelloKeys: hyConfig.TLSConfig.ECHKeys,
 			},
 			ForceHTTPS: c.Masquerade.ForceHTTPS,
 		}
@@ -1328,6 +1500,22 @@ func runServer(v *viper.Viper) {
 	if err != nil {
 		logger.Fatal("failed to load server config", zap.Error(err))
 	}
+
+	mimicInst, err := mimic.Start(
+		mimic.Config{
+			Enabled:   config.Mimic.Enabled,
+			Interface: config.Mimic.Interface,
+			XDPMode:   config.Mimic.XDPMode,
+			Path:      config.Mimic.Path,
+			ExtraArgs: config.Mimic.ExtraArgs,
+		},
+		mimic.RoleServer, []*net.UDPAddr{listenUDPAddr(config.Listen)}, logger,
+		func(err error) { logger.Fatal("mimic stopped", zap.Error(err)) },
+	)
+	if err != nil {
+		logger.Fatal("failed to start mimic", zap.Error(err))
+	}
+	defer mimicInst.Close()
 
 	s, err := server.NewServer(hyConfig)
 	if err != nil {
@@ -1450,6 +1638,19 @@ func (m *masqHandlerLogWrapper) ServeHTTP(w http.ResponseWriter, r *http.Request
 	m.H.ServeHTTP(w, r)
 }
 
+// rejectConnect answers CONNECT with 405, as we are not a forward proxy.
+// Handlers that ignore the method would otherwise reply 200, which clients
+// take as an established tunnel.
+func rejectConnect(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
 func extractPortFromAddr(addr string) int {
 	_, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -1460,4 +1661,17 @@ func extractPortFromAddr(addr string) int {
 		return 0
 	}
 	return port
+}
+
+// listenUDPAddr resolves the listen string for Mimic's filter. A wildcard host
+// stays wildcard: Mimic accepts one for a local filter.
+func listenUDPAddr(listen string) *net.UDPAddr {
+	if listen == "" {
+		listen = defaultListenAddr
+	}
+	addr, err := net.ResolveUDPAddr("udp", listen)
+	if err != nil {
+		return &net.UDPAddr{}
+	}
+	return addr
 }

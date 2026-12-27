@@ -41,8 +41,6 @@ var certCmd = &cobra.Command{
 }
 
 func init() {
-	initCertFlags()
-	rootCmd.AddCommand(certCmd)
 }
 
 func initCertFlags() {

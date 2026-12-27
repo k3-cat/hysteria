@@ -1,13 +1,18 @@
 [project]
-name = "hysteria-build"
-version = "0.1.0"
+name = "hysteria-dev-tools"
+version = "0"
+description = "Build script (hyperbole) and Python test helpers for Hysteria"
 requires-python = ">=3.13"
 dependencies = [
-    "urllib3~=2.6.3",
+    "urllib3~=2.8.1",
 ]
 
 [dependency-groups]
 test = [
-    "cryptography~=47.0.0",
+    "cryptography~=50.0.0",
     "flask~=3.1.3",
+    "pysocks>=1.7",
 ]
+
+[tool.uv]
+package = false

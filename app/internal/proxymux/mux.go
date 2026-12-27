@@ -75,12 +75,14 @@ func (l *muxListener) mainLoop() {
 
 	for {
 		var socksCloseChan, httpCloseChan chan struct{}
+		l.lock.Lock()
 		if l.httpListener != nil {
 			httpCloseChan = l.httpListener.closeChan
 		}
 		if l.socksListener != nil {
 			socksCloseChan = l.socksListener.closeChan
 		}
+		l.lock.Unlock()
 		select {
 		case <-l.closeChan:
 			return
@@ -243,6 +245,7 @@ type subListener struct {
 	acceptErrorFunc func() error
 	// notify upstream that we are closed
 	closeChan chan struct{}
+	closeOnce sync.Once
 
 	// Listener.Addr() implementation of base listener
 	addrFunc func() net.Addr
@@ -272,12 +275,7 @@ func (l *subListener) Addr() net.Addr {
 // Close implements net.Listener.Close.
 // Upstream should use close(l.acceptChan) instead.
 func (l *subListener) Close() error {
-	select {
-	case <-l.closeChan:
-		return nil
-	default:
-	}
-	close(l.closeChan)
+	l.closeOnce.Do(func() { close(l.closeChan) })
 	return nil
 }
 

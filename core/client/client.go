@@ -36,9 +36,10 @@ type HyUDPConn interface {
 }
 
 type HandshakeInfo struct {
-	UDPEnabled bool
-	Tx         uint64 // 0 if using BBR
-	ServerAddr net.Addr
+	UDPEnabled  bool
+	Tx          uint64 // 0 if using BBR
+	ServerAddr  net.Addr
+	ECHAccepted bool
 }
 
 func NewClient(config *Config) (Client, *HandshakeInfo, error) {
@@ -72,11 +73,12 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 	}
 	// Convert config to TLS config & QUIC config
 	tlsConfig := &tls.Config{
-		ServerName:            c.config.TLSConfig.ServerName,
-		InsecureSkipVerify:    c.config.TLSConfig.InsecureSkipVerify,
-		VerifyPeerCertificate: c.config.TLSConfig.VerifyPeerCertificate,
-		RootCAs:               c.config.TLSConfig.RootCAs,
-		GetClientCertificate:  c.config.TLSConfig.GetClientCertificate,
+		ServerName:                     c.config.TLSConfig.ServerName,
+		InsecureSkipVerify:             c.config.TLSConfig.InsecureSkipVerify,
+		VerifyPeerCertificate:          c.config.TLSConfig.VerifyPeerCertificate,
+		RootCAs:                        c.config.TLSConfig.RootCAs,
+		GetClientCertificate:           c.config.TLSConfig.GetClientCertificate,
+		EncryptedClientHelloConfigList: c.config.TLSConfig.ECHConfigList,
 	}
 	quicConfig := &quic.Config{
 		InitialStreamReceiveWindow:     c.config.QUICConfig.InitialStreamReceiveWindow,
@@ -90,8 +92,15 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 		MaxDatagramFrameSize:           protocol.MaxDatagramFrameSize,
 		OmitMaxDatagramFrameSize:       true,
 		DisablePathManager:             true,
+		ChromeParrot:                   !c.config.QUICConfig.DisableChromeParrot,
 	}
-	tr := &quic.Transport{Conn: pktConn}
+	tr := &quic.Transport{Conn: pktConn, DisableGSO: c.config.QUICConfig.DisableGSO}
+	if !c.config.QUICConfig.DisableChromeParrot {
+		// Chrome uses a zero-length source connection ID. This has to be set on the
+		// Transport, since it fixes the length at which incoming packets' connection
+		// IDs are parsed; leaving it default yields 4-byte IDs, visible on the wire.
+		tr.ConnectionIDGenerator = quic.ZeroLengthConnectionIDGenerator{}
+	}
 	// Prepare RoundTripper
 	var conn *quic.Conn
 	rt := &http3.Transport{
@@ -130,6 +139,7 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 		return nil, coreErrs.ConnectError{Err: err}
 	}
 	if resp.StatusCode != protocol.StatusAuthOK {
+		_ = resp.Body.Close()
 		_ = conn.CloseWithError(closeErrCodeProtocolError, "")
 		_ = tr.Close()
 		_ = pktConn.Close()
@@ -150,7 +160,7 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 			actualTx = c.config.BandwidthConfig.MaxTx
 		}
 		if actualTx > 0 {
-			congestion.UseBrutal(conn, actualTx)
+			congestion.UseBrutal(conn, actualTx, c.config.BandwidthConfig.DisableLossCompensation)
 		} else {
 			// We don't know our own bandwidth either, use the configured congestion controller.
 			congestion.UseConfigured(conn, c.config.CongestionConfig.Type, c.config.CongestionConfig.BBRProfile)
@@ -165,9 +175,10 @@ func (c *clientImpl) connect() (*HandshakeInfo, error) {
 		c.udpSM = newUDPSessionManager(&udpIOImpl{Conn: conn})
 	}
 	return &HandshakeInfo{
-		UDPEnabled: authResp.UDPEnabled,
-		Tx:         actualTx,
-		ServerAddr: c.config.ServerAddr,
+		UDPEnabled:  authResp.UDPEnabled,
+		Tx:          actualTx,
+		ServerAddr:  c.config.ServerAddr,
+		ECHAccepted: conn.ConnectionState().TLS.ECHAccepted,
 	}, nil
 }
 
@@ -234,19 +245,16 @@ func (c *clientImpl) Close() error {
 	return nil
 }
 
-var nonPermanentErrors = []error{
-	quic.StreamLimitReachedError{},
-}
-
 // wrapIfConnectionClosed checks if the error returned by quic-go
-// is recoverable (listed in nonPermanentErrors) or permanent.
+// is recoverable (stream limit reached) or permanent.
 // Recoverable errors are returned as-is,
 // permanent ones are wrapped as ClosedError.
 func wrapIfConnectionClosed(err error) error {
-	for _, e := range nonPermanentErrors {
-		if errors.Is(err, e) {
-			return err
-		}
+	// quic-go returns *StreamLimitReachedError, which errors.Is
+	// does not match against a StreamLimitReachedError{} value.
+	var streamLimitErr *quic.StreamLimitReachedError
+	if errors.As(err, &streamLimitErr) || errors.Is(err, quic.StreamLimitReachedError{}) {
+		return err
 	}
 	return coreErrs.ClosedError{Err: err}
 }
@@ -303,6 +311,8 @@ func (c *tcpConn) SetWriteDeadline(t time.Time) error {
 
 type udpIOImpl struct {
 	Conn *quic.Conn
+
+	lastAddr string // Address of the last message received
 }
 
 func (io *udpIOImpl) ReceiveMessage() (*protocol.UDPMessage, error) {
@@ -312,11 +322,12 @@ func (io *udpIOImpl) ReceiveMessage() (*protocol.UDPMessage, error) {
 			// Connection error, this will stop the session manager
 			return nil, err
 		}
-		udpMsg, err := protocol.ParseUDPMessage(msg)
+		udpMsg, err := protocol.ParseUDPMessageReuseAddr(msg, io.lastAddr)
 		if err != nil {
 			// Invalid message, this is fine - just wait for the next
 			continue
 		}
+		io.lastAddr = udpMsg.Addr
 		return udpMsg, nil
 	}
 }
